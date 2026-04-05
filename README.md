@@ -32,6 +32,6 @@ In this scenario, `AUDIO_DEV = "hw:2,0"`, because you are using the card 2 and d
 Whenever the script is running, video fade-out/fade-in is the trigger for its record/stop and save sequence.
 
 The script stars without recording (IDLE state). Whenever a full black frame is detected (fade-out) it will enter ARMED state, where the next fade-in will trigger the video recording (RECORDING state).
-The next fade-out in RECORDING state will trigger a save file and go back to IDLE mode. To rearm the capture, it is needed to fade-in/fade-out againg.
+The next fade-out in RECORDING state will trigger a save file and go back to IDLE mode. To rearm the capture, it is needed to fade-in/fade-out again.
 
 This is implemented this way to avoid any hardware modifications on the VCR camera and still be able to use one of its buttons to generate new videos.
