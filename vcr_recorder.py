@@ -1,0 +1,112 @@
+# vcr_recorder.py
+# Python script to record videos using a caputure board
+# The trigger to start/end the recording is the image fade-out
+# Whenever a frame is fully dark, the script will save the current recording and start a new one
+# The state machine logic is the following:
+# start -> fade-out -> fade-in   -> fade-out      -> fade-in -> fade-out -> fade-in   -> ...
+# IDLE  -> ARMED    -> RECORDING -> SAVE and IDLE -> IDLE    -> ARMED    -> RECORDING -> ...
+
+import subprocess
+import sys
+import time
+
+# Video and audio ports
+VIDEO_DEV = "/dev/video0"
+AUDIO_DEV = "hw:1,0"
+
+# Brightness thresholds to detect black frames
+THRESHOLD_BLACK = 0.08
+THRESHOLD_VIDEO = 0.15
+
+# Parses the YAVG value from FFmpeg signalstats output
+def get_brightness(line):
+    if "YAVG=" in line:
+        try:
+            return float(line.split('=')[1].strip())
+        except (ValueError, IndexError):
+            return None
+    return None
+
+# Starts FFmpeg in 'null' mode just to report brightness metadata
+def run_monitor():
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "info",
+        "-f", "v4l2", "-input_format", "mjpeg", "-video_size", "640x480", "-framerate", "24", "-i", VIDEO_DEV,
+        "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+        "-f", "null", "-"
+    ]
+    return subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
+
+# Starts the actual recording process
+def run_recorder(filename):
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "info",
+        "-f", "v4l2", "-input_format", "mjpeg", "-video_size", "640x480", "-framerate", "24", "-i", VIDEO_DEV,
+        "-f", "alsa", "-i", AUDIO_DEV,
+        "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+        "-f", "matroska", filename, "-y"
+    ]
+    return subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
+
+# Main loop
+def main():
+    file_idx = 1
+
+    while True:
+        # PHASE 1: IDLE (Waiting for first Black frame)
+        print("[*] STATE: IDLE. Waiting for video to go BLACK...")
+        monitor = run_monitor()
+        try:
+            while True:
+                line = monitor.stdout.readline()
+                b = get_brightness(line)
+                if b is not None and b < THRESHOLD_BLACK:
+                    print("[!] STATE: ARMED. System is black. Waiting for Fade-In...")
+                    break
+            monitor.terminate()
+            monitor.wait()
+        except KeyboardInterrupt:
+            monitor.terminate()
+            sys.exit()
+
+        # PHASE 2: ARMED (Waiting for Fade-In)
+        monitor = run_monitor()
+        try:
+            while True:
+                line = monitor.stdout.readline()
+                b = get_brightness(line)
+                if b is not None and b > THRESHOLD_VIDEO:
+                    print(f"===> STATE: RECORDING capture_{file_idx}.mkv")
+                    break
+            monitor.terminate()
+            monitor.wait()
+        except KeyboardInterrupt:
+            monitor.terminate()
+            sys.exit()
+
+        # PHASE 3: RECORDING (Waiting for Fade-Out)
+        recorder = run_recorder(f"capture_{file_idx}.mkv")
+        try:
+            while True:
+                line = recorder.stdout.readline()
+                b = get_brightness(line)
+                if b is not None and b < THRESHOLD_BLACK:
+                    print(f"===> STATE: SAVED. Returning to IDLE.")
+                    recorder.terminate()
+                    recorder.wait()
+                    file_idx += 1
+                    break
+        except KeyboardInterrupt:
+            recorder.terminate()
+            sys.exit()
+
+        # Small sleep to let the camera device "breath" between switches
+        time.sleep(1)
+
+if __name__ == "__main__":
+    main()
