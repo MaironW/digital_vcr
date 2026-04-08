@@ -9,6 +9,8 @@
 import subprocess
 import sys
 import time
+import threading
+from datetime import datetime
 
 # Video and audio ports
 VIDEO_DEV = "/dev/video0"
@@ -17,6 +19,12 @@ AUDIO_DEV = "hw:1,0"
 # Brightness thresholds to detect black frames
 THRESHOLD_BLACK = 0.08
 THRESHOLD_VIDEO = 0.15
+
+# LED configurations
+LED_BRIGHTNESS = "/sys/class/leds/ACT/brightness"
+LED_TRIGGER    = "/sys/class/leds/ACT/trigger"
+LED_MODE       = "OFF" # OFF, IDLE, ARMED, RECORDING, SAVED
+LED_LOCK       = threading.Lock()
 
 # Parses the YAVG value from FFmpeg signalstats output
 def get_brightness(line):
@@ -53,13 +61,73 @@ def run_recorder(filename):
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
     )
 
+# Disable default LED activity
+def led_setup():
+    with open(LED_TRIGGER, "w") as f:
+        f.write("none")
+
+# Enable LED
+def led_on():
+    with open(LED_BRIGHTNESS, "w") as f:
+        f.write("1")
+
+# Disable LED
+def led_off():
+    with open(LED_BRIGHTNESS, "w") as f:
+        f.write("0")
+
+# Configure the LED according to the mode
+def led_controller():
+    while True:
+        with LED_LOCK:
+            mode = LED_MODE
+
+        if mode == "OFF":
+            led_off()
+            time.sleep(0.5)
+
+        elif mode == "IDLE":
+            led_on()
+            time.sleep(0.2)
+            led_off()
+            time.sleep(1.0)   # slow blink
+
+        elif mode == "ARMED":
+            led_on()
+            time.sleep(0.5)   # solid ON (refresh loop)
+
+        elif mode == "RECORDING":
+            led_on()
+            time.sleep(0.2)
+            led_off()
+            time.sleep(0.2)   # fast blink
+
+        elif mode == "SAVED":
+            # two quick flashes
+            for _ in range(2):
+                led_on()
+                time.sleep(0.1)
+                led_off()
+                time.sleep(0.1)
+            time.sleep(0.5)
+
+def set_led_mode(mode):
+    global LED_MODE
+    with LED_LOCK:
+        LED_MODE = mode
+
 # Main loop
 def main():
     file_idx = 1
+    filename = "capture.mkv"
+
+    led_setup()
+    threading.Thread(target=led_controller, daemon=True).start()
 
     while True:
         # PHASE 1: IDLE (Waiting for first Black frame)
         print("[*] STATE: IDLE. Waiting for video to go BLACK...")
+        set_led_mode("IDLE")
         monitor = run_monitor()
         try:
             while True:
@@ -67,6 +135,7 @@ def main():
                 b = get_brightness(line)
                 if b is not None and b < THRESHOLD_BLACK:
                     print("[!] STATE: ARMED. System is black. Waiting for Fade-In...")
+                    set_led_mode("ARMED")
                     break
             monitor.terminate()
             monitor.wait()
@@ -81,7 +150,10 @@ def main():
                 line = monitor.stdout.readline()
                 b = get_brightness(line)
                 if b is not None and b > THRESHOLD_VIDEO:
-                    print(f"===> STATE: RECORDING capture_{file_idx}.mkv")
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    filename = f"capture_{timestamp}.mkv"
+                    print(f"===> STATE: RECORDING {filename}")
+                    set_led_mode("RECORDING")
                     break
             monitor.terminate()
             monitor.wait()
@@ -90,13 +162,14 @@ def main():
             sys.exit()
 
         # PHASE 3: RECORDING (Waiting for Fade-Out)
-        recorder = run_recorder(f"capture_{file_idx}.mkv")
+        recorder = run_recorder(filename)
         try:
             while True:
                 line = recorder.stdout.readline()
                 b = get_brightness(line)
                 if b is not None and b < THRESHOLD_BLACK:
                     print(f"===> STATE: SAVED. Returning to IDLE.")
+                    set_led_mode("SAVED")
                     recorder.terminate()
                     recorder.wait()
                     file_idx += 1
